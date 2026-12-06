@@ -5,12 +5,14 @@ from rest_framework.authtoken.views import obtain_auth_token
 from collabdocs.views.users import UserViewSet
 from collabdocs.views.workspaces import WorkspaceViewSet
 from collabdocs.views.documents import DocumentViewSet
+from collabdocs.views.tags import TagViewSet
 
 
 router = DefaultRouter()
 router.register('users', UserViewSet, basename='user')
 router.register('workspaces', WorkspaceViewSet, basename='workspace')
 router.register('documents', DocumentViewSet, basename='document')
+router.register('tags', TagViewSet, basename='tag')
 
 urlpatterns = [
     path('token/', obtain_auth_token, name='api_token'),

@@ -97,9 +97,8 @@ class Document(UUIDModel):
             if self._state.adding:
                 self.version_counter = 0
                 super().save(*args, **kwargs)
-                locked_document = type(self).objects.select_for_update().get(
-                    pk=self.pk
-                )
+                # lock the row so two simultaneous saves cannot get the same number
+                type(self).objects.select_for_update().get(pk=self.pk)
             else:
                 locked_document = type(self).objects.select_for_update().get(
                     pk=self.pk
@@ -107,16 +106,7 @@ class Document(UUIDModel):
                 self.version_counter = locked_document.version_counter
                 super().save(*args, **kwargs)
 
-            latest_version_number = (
-                DocumentVersion.objects.filter(document_id=self.pk).aggregate(
-                    max_version=Max('version_number')
-                )['max_version']
-                or 0
-            )
-            version_number = max(
-                locked_document.version_counter,
-                latest_version_number,
-            ) + 1
+            version_number = self.versions.count() + 1
             type(self).objects.filter(pk=self.pk).update(
                 version_counter=version_number
             )
@@ -125,7 +115,7 @@ class Document(UUIDModel):
                 document=self,
                 content=self.content,
                 version_number=version_number,
-                saved_by=self.created_by,
+                saved_by=getattr(self, '_saved_by', None) or self.created_by,
             )
 
     def __str__(self):
