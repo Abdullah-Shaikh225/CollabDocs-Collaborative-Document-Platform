@@ -88,6 +88,11 @@ class DocumentAdmin(admin.ModelAdmin):
     search_fields = ('title', 'content', 'workspace__name', 'created_by__email')
     readonly_fields = ('id', 'updated_at')
 
+    def save_model(self, request, obj, form, change):
+        obj._version_saved_by = request.user
+        obj._audit_actor = request.user
+        super().save_model(request, obj, form, change)
+
 
 @admin.register(DocumentVersion)
 class DocumentVersionAdmin(admin.ModelAdmin):

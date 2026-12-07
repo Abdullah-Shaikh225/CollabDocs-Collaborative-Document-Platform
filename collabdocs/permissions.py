@@ -53,3 +53,27 @@ class IsWorkspaceEditorOrAdmin(IsWorkspaceMember):
             and membership.role
             in (WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.EDITOR)
         )
+
+
+class IsCommentAuthor(IsWorkspaceMember):
+    message = 'Only the comment author can edit this comment.'
+
+    def has_object_permission(self, request, view, obj):
+        return (
+            super().has_object_permission(request, view, obj)
+            and obj.author_id == request.user.pk
+        )
+
+
+class IsCommentAuthorOrWorkspaceAdmin(IsWorkspaceMember):
+    message = 'Only the comment author or a workspace admin can delete this comment.'
+
+    def has_object_permission(self, request, view, obj):
+        membership = _membership_for(request.user, _workspace_for(obj))
+        return bool(
+            membership
+            and (
+                obj.author_id == request.user.pk
+                or membership.role == WorkspaceMember.Role.ADMIN
+            )
+        )

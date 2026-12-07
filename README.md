@@ -41,6 +41,8 @@ SQLite is used by default. To use PostgreSQL, set `DB_ENGINE=postgresql` and the
 - `POST /api/documents/{uuid}/tags/`
 - `GET|POST|PUT|PATCH|DELETE /api/tags/{uuid}/`
 
+Creating a tag requires a non-empty `documents` list; the caller must be an editor or admin in each selected document's workspace. Renaming or deleting a shared tag likewise requires editor/admin access to every workspace using that tag.
+
 Use `Authorization: Token <token>` for authenticated endpoints.
 
 ## Tests

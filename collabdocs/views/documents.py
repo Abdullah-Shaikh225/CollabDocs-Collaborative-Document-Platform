@@ -34,8 +34,10 @@ class DocumentViewSet(ModelViewSet):
     )
 
     def get_permissions(self):
-        if self.action in ('create', 'update', 'partial_update', 'tags', 'destroy', 'comments'):
-            if self.action == 'comments' and self.request.method == 'GET':
+        if self.action in ('create', 'update', 'partial_update', 'tags', 'destroy'):
+            permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
+        elif self.action == 'comments':
+            if self.request.method in ('GET', 'POST'):
                 permission_classes = [IsAuthenticated, IsWorkspaceMember]
             else:
                 permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
@@ -130,6 +132,9 @@ class DocumentViewSet(ModelViewSet):
         try:
             with transaction.atomic():
                 set_audit_actor(self.request.user)
+                document = serializer.instance
+                if document is not None:
+                    document._version_saved_by = self.request.user
                 document = serializer.save()
                 document._audit_actor = self.request.user
         except IntegrityError as exc:
@@ -194,9 +199,6 @@ class DocumentViewSet(ModelViewSet):
                         tag.save()
                     tags.append(tag)
                 document.tags.add(*tags)
-                existing_tag_ids = list(
-                    document.tags.values_list('id', flat=True)
-                )
         except IntegrityError as exc:
             raise ValidationError(
                 {'detail': 'Could not add tags because of a database conflict.'}

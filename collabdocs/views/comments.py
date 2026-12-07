@@ -8,7 +8,8 @@ from rest_framework.viewsets import ModelViewSet
 
 from collabdocs.models import Comment
 from collabdocs.permissions import (
-    IsWorkspaceEditorOrAdmin,
+    IsCommentAuthor,
+    IsCommentAuthorOrWorkspaceAdmin,
     IsWorkspaceMember,
 )
 from collabdocs.serializers.documents import CommentSerializer
@@ -24,8 +25,10 @@ class CommentViewSet(ModelViewSet):
     )
 
     def get_permissions(self):
-        if self.action in ('create', 'update', 'partial_update', 'destroy'):
-            permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
+        if self.action in ('update', 'partial_update'):
+            permission_classes = [IsAuthenticated, IsCommentAuthor]
+        elif self.action == 'destroy':
+            permission_classes = [IsAuthenticated, IsCommentAuthorOrWorkspaceAdmin]
         else:
             permission_classes = [IsAuthenticated, IsWorkspaceMember]
         return [permission() for permission in permission_classes]
@@ -70,14 +73,13 @@ class CommentViewSet(ModelViewSet):
             ) from exc
 
     def perform_update(self, serializer):
-        set_audit_actor(self.request.user)
-        comment = serializer.save()
+        with transaction.atomic():
+            set_audit_actor(self.request.user)
+            serializer.save()
 
     def perform_destroy(self, instance):
         from collabdocs.models import AuditLog
 
-        document = instance.document
-        self.check_object_permissions(self.request, document)
         object_id = str(instance.pk)
         with transaction.atomic():
             instance.delete()

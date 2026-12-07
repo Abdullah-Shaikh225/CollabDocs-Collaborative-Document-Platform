@@ -93,6 +93,9 @@ class Document(UUIDModel):
     version_counter = models.PositiveIntegerField(default=0, editable=False)
 
     def save(self, *args, **kwargs):
+        version_saved_by = getattr(self, '_version_saved_by', self.created_by)
+        if hasattr(self, '_version_saved_by'):
+            del self._version_saved_by
         with transaction.atomic():
             if self._state.adding:
                 self.version_counter = 0
@@ -125,7 +128,7 @@ class Document(UUIDModel):
                 document=self,
                 content=self.content,
                 version_number=version_number,
-                saved_by=self.created_by,
+                saved_by=version_saved_by,
             )
 
     def __str__(self):
