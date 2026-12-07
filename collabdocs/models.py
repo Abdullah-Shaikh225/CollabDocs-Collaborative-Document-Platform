@@ -1,3 +1,4 @@
+
 import uuid
 
 from django.contrib.auth.models import AbstractUser
@@ -6,14 +7,22 @@ from django.db.models import Max
 
 
 class UUIDModel(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
 
     class Meta:
         abstract = True
 
 
 class User(AbstractUser):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
     first_name = models.CharField(max_length=50)
     last_name = models.CharField(max_length=50)
     email = models.CharField(max_length=254, unique=True)
@@ -90,43 +99,87 @@ class Document(UUIDModel):
     )
     status = models.CharField(max_length=9, choices=Status.choices)
     updated_at = models.DateTimeField(auto_now=True)
-    version_counter = models.PositiveIntegerField(default=0, editable=False)
+    version_counter = models.PositiveIntegerField(
+        default=0,
+        editable=False
+    )
 
     def save(self, *args, **kwargs):
-        with transaction.atomic():
-            if self._state.adding:
-                self.version_counter = 0
-                super().save(*args, **kwargs)
-                locked_document = type(self).objects.select_for_update().get(
-                    pk=self.pk
-                )
-            else:
-                locked_document = type(self).objects.select_for_update().get(
-                    pk=self.pk
-                )
-                self.version_counter = locked_document.version_counter
-                super().save(*args, **kwargs)
+        if hasattr(self, '_version_saved_by'):
+            version_saved_by = self._version_saved_by
+        else:
+            version_saved_by = getattr(
+                self,
+                '_saved_by',
+                self.created_by,
+            )
 
-            latest_version_number = (
-                DocumentVersion.objects.filter(document_id=self.pk).aggregate(
-                    max_version=Max('version_number')
-                )['max_version']
-                or 0
-            )
-            version_number = max(
-                locked_document.version_counter,
-                latest_version_number,
-            ) + 1
-            type(self).objects.filter(pk=self.pk).update(
-                version_counter=version_number
-            )
-            self.version_counter = version_number
-            DocumentVersion.objects.create(
-                document=self,
-                content=self.content,
-                version_number=version_number,
-                saved_by=self.created_by,
-            )
+        explicit_actor = (
+            getattr(self, '_version_saved_by', None)
+            or getattr(self, '_saved_by', None)
+        )
+        missing_actor = object()
+        previous_audit_actor = getattr(
+            self,
+            '_audit_actor',
+            missing_actor,
+        )
+
+        if explicit_actor is not None:
+            self._audit_actor = explicit_actor
+
+        if hasattr(self, '_version_saved_by'):
+            del self._version_saved_by
+
+        if hasattr(self, '_saved_by'):
+            del self._saved_by
+
+        try:
+            with transaction.atomic():
+                if self._state.adding:
+                    self.version_counter = 0
+                    super().save(*args, **kwargs)
+
+                    locked_document = type(self).objects.select_for_update().get(
+                        pk=self.pk
+                    )
+                else:
+                    locked_document = type(self).objects.select_for_update().get(
+                        pk=self.pk
+                    )
+                    self.version_counter = locked_document.version_counter
+                    super().save(*args, **kwargs)
+
+                latest_version_number = (
+                    DocumentVersion.objects.filter(
+                        document_id=self.pk
+                    ).aggregate(
+                        max_version=Max('version_number')
+                    )['max_version'] or 0
+                )
+
+                version_number = max(
+                    locked_document.version_counter,
+                    latest_version_number,
+                ) + 1
+
+                type(self).objects.filter(pk=self.pk).update(
+                    version_counter=version_number
+                )
+
+                self.version_counter = version_number
+
+                DocumentVersion.objects.create(
+                    document=self,
+                    content=self.content,
+                    version_number=version_number,
+                    saved_by=version_saved_by,
+                )
+        finally:
+            if previous_audit_actor is missing_actor:
+                self.__dict__.pop('_audit_actor', None)
+            else:
+                self._audit_actor = previous_audit_actor
 
     def __str__(self):
         return self.title
@@ -153,6 +206,10 @@ class DocumentVersion(UUIDModel):
             models.UniqueConstraint(
                 fields=['document', 'version_number'],
                 name='unique_document_version_number',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(version_number__gte=1),
+                name='document_version_positive',
             ),
         ]
 
@@ -188,6 +245,14 @@ class Comment(UUIDModel):
 
 class Tag(UUIDModel):
     name = models.CharField(max_length=100, unique=True)
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='created_tags',
+        editable=False,
+    )
     documents = models.ManyToManyField(
         Document,
         related_name='tags',
