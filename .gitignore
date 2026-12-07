@@ -1,4 +1,3 @@
-@"
 # Environment and secrets
 .env
 .env.*
@@ -17,6 +16,7 @@ __pycache__/
 # Local databases
 db.sqlite3
 *.sqlite3
+collabdocs_db
 
 # Logs and testing
 *.log
@@ -31,4 +31,3 @@ htmlcov/
 # OS files
 .DS_Store
 Thumbs.db
-"@ | Set-Content -Encoding utf8 .gitignore

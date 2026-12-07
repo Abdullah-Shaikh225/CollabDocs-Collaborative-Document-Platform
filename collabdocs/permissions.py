@@ -6,6 +6,9 @@ from collabdocs.models import Workspace, WorkspaceMember
 def _workspace_for(obj):
     if isinstance(obj, Workspace):
         return obj
+    document = getattr(obj, 'document', None)
+    if document is not None:
+        return getattr(document, 'workspace', None)
     return getattr(obj, 'workspace', None)
 
 

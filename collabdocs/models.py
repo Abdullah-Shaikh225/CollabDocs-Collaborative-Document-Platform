@@ -154,6 +154,10 @@ class DocumentVersion(UUIDModel):
                 fields=['document', 'version_number'],
                 name='unique_document_version_number',
             ),
+            models.CheckConstraint(
+                condition=models.Q(version_number__gte=1),
+                name='document_version_positive',
+            ),
         ]
 
     def __str__(self):

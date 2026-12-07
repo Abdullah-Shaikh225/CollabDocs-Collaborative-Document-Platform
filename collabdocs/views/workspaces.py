@@ -7,19 +7,20 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
-from collabdocs.models import Document, Workspace, WorkspaceMember
+from collabdocs.models import AuditLog, Document, Workspace, WorkspaceMember
 from collabdocs.permissions import IsWorkspaceAdmin, IsWorkspaceMember
 from collabdocs.serializers.workspaces import (
     WorkspaceMemberCreateSerializer,
     WorkspaceMemberSerializer,
     WorkspaceSerializer,
 )
+from collabdocs.middleware import set_audit_actor
 
 
 class WorkspaceViewSet(ModelViewSet):
     serializer_class = WorkspaceSerializer
     lookup_field = 'id'
-    http_method_names = ['get', 'post', 'head', 'options']
+    http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
     lookup_value_regex = (
         r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
         r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
@@ -30,7 +31,7 @@ class WorkspaceViewSet(ModelViewSet):
             permission_classes = [IsAuthenticated]
         elif (
             self.action == 'members'
-            and self.request.method == 'POST'
+            and self.request.method in ('POST', 'PUT', 'PATCH', 'DELETE')
         ):
             permission_classes = [IsAuthenticated, IsWorkspaceAdmin]
         else:
@@ -42,6 +43,8 @@ class WorkspaceViewSet(ModelViewSet):
             return Workspace.objects.none()
         return (
             Workspace.objects.filter(members__user=self.request.user)
+            .select_related('owner')
+            .prefetch_related('members')
             .annotate(member_count=Count('members'))
             .distinct()
         )
@@ -57,7 +60,9 @@ class WorkspaceViewSet(ModelViewSet):
         serializer.is_valid(raise_exception=True)
 
         with transaction.atomic():
+            set_audit_actor(request.user)
             workspace = serializer.save(owner=request.user)
+            workspace._audit_actor = request.user
             WorkspaceMember.objects.create(
                 workspace=workspace,
                 user=request.user,
@@ -72,7 +77,11 @@ class WorkspaceViewSet(ModelViewSet):
             headers=headers,
         )
 
-    @action(detail=True, methods=['get', 'post'], url_path='members')
+    @action(
+        detail=True,
+        methods=['get', 'post', 'put', 'patch', 'delete'],
+        url_path='members',
+    )
     def members(self, request, id=None):
         workspace = self.get_object()
 
@@ -80,6 +89,67 @@ class WorkspaceViewSet(ModelViewSet):
             members = workspace.members.select_related('user')
             serializer = WorkspaceMemberSerializer(members, many=True)
             return Response(serializer.data)
+
+        if request.method == 'DELETE':
+            user_id = request.data.get('user')
+            if not user_id:
+                return Response(
+                    {'detail': 'A user UUID is required.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                member = workspace.members.select_related('user').get(user_id=user_id)
+            except WorkspaceMember.DoesNotExist:
+                return Response(
+                    {'detail': 'Workspace membership not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if member.user_id == workspace.owner_id:
+                return Response(
+                    {'detail': 'The workspace owner cannot be removed.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            with transaction.atomic():
+                object_id = str(member.pk)
+                member.delete()
+                AuditLog.objects.create(
+                    actor=request.user,
+                    action='workspace_member_removed',
+                    model_name='WorkspaceMember',
+                    object_id=object_id,
+                )
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        if request.method in ('PUT', 'PATCH'):
+            user_id = request.data.get('user')
+            if not user_id:
+                return Response(
+                    {'detail': 'A user UUID is required.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                member = workspace.members.select_related('user').get(user_id=user_id)
+            except WorkspaceMember.DoesNotExist:
+                return Response(
+                    {'detail': 'Workspace membership not found.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if member.user_id == workspace.owner_id:
+                return Response(
+                    {'detail': 'The workspace owner role cannot be changed.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            serializer = WorkspaceMemberCreateSerializer(
+                member,
+                data=request.data,
+                partial=request.method == 'PATCH',
+            )
+            serializer.is_valid(raise_exception=True)
+            with transaction.atomic():
+                set_audit_actor(request.user)
+                member = serializer.save(workspace=workspace)
+                member._audit_actor = request.user
+            return Response(WorkspaceMemberSerializer(member).data)
 
         serializer = WorkspaceMemberCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -93,7 +163,9 @@ class WorkspaceViewSet(ModelViewSet):
 
         try:
             with transaction.atomic():
+                set_audit_actor(request.user)
                 member = serializer.save(workspace=workspace)
+                member._audit_actor = request.user
         except IntegrityError:
             if WorkspaceMember.objects.filter(
                 workspace=workspace,

@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from rest_framework import status
 from rest_framework.decorators import action
@@ -10,11 +10,14 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from collabdocs.models import Document, Tag, User
+from collabdocs.models import AuditLog, Comment
 from collabdocs.permissions import (
     IsWorkspaceEditorOrAdmin,
     IsWorkspaceMember,
 )
+from collabdocs.middleware import set_audit_actor
 from collabdocs.serializers.documents import (
+    CommentSerializer,
     DocumentSerializer,
     DocumentTagsInputSerializer,
     DocumentVersionSerializer,
@@ -24,19 +27,22 @@ from collabdocs.serializers.documents import (
 class DocumentViewSet(ModelViewSet):
     serializer_class = DocumentSerializer
     lookup_field = 'id'
-    http_method_names = ['get', 'post', 'put', 'head', 'options']
+    http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
     lookup_value_regex = (
         r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
         r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
     )
 
     def get_permissions(self):
-        if self.action in ('create', 'update', 'partial_update', 'tags'):
-            permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
+        if self.action in ('create', 'update', 'partial_update', 'tags', 'destroy', 'comments'):
+            if self.action == 'comments' and self.request.method == 'GET':
+                permission_classes = [IsAuthenticated, IsWorkspaceMember]
+            else:
+                permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
         elif self.action in ('versions', 'stats'):
             permission_classes = [IsAuthenticated, IsWorkspaceMember]
         else:
-            permission_classes = [IsAuthenticated]
+            permission_classes = [IsAuthenticated, IsWorkspaceEditorOrAdmin]
         return [permission() for permission in permission_classes]
 
     def get_queryset(self):
@@ -110,12 +116,39 @@ class DocumentViewSet(ModelViewSet):
     def perform_create(self, serializer):
         workspace = serializer.validated_data['workspace']
         self.check_object_permissions(self.request, workspace)
-        with transaction.atomic():
-            serializer.save(created_by=self.request.user)
+        try:
+            with transaction.atomic():
+                set_audit_actor(self.request.user)
+                document = serializer.save(created_by=self.request.user)
+                document._audit_actor = self.request.user
+        except IntegrityError as exc:
+            raise ValidationError(
+                {'detail': 'Could not create document because of a database conflict.'}
+            ) from exc
 
     def perform_update(self, serializer):
+        try:
+            with transaction.atomic():
+                set_audit_actor(self.request.user)
+                document = serializer.save()
+                document._audit_actor = self.request.user
+        except IntegrityError as exc:
+            raise ValidationError(
+                {'detail': 'Could not update document because of a database conflict.'}
+            ) from exc
+
+    def destroy(self, request, *args, **kwargs):
+        document = self.get_object()
+        object_id = str(document.pk)
         with transaction.atomic():
-            serializer.save()
+            document.delete()
+            AuditLog.objects.create(
+                actor=request.user,
+                action='document_deleted',
+                model_name='Document',
+                object_id=object_id,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['get'], url_path='versions')
     def versions(self, request, id=None):
@@ -150,16 +183,63 @@ class DocumentViewSet(ModelViewSet):
         serializer.is_valid(raise_exception=True)
         tag_names = serializer.validated_data['tags']
 
-        with transaction.atomic():
-            tags = []
-            for name in tag_names:
-                tag = Tag.objects.filter(name__iexact=name).order_by('pk').first()
-                if tag is None:
-                    tag, _ = Tag.objects.get_or_create(name=name)
-                tags.append(tag)
-            document.tags.add(*tags)
+        try:
+            with transaction.atomic():
+                tags = []
+                for name in tag_names:
+                    tag = Tag.objects.filter(name__iexact=name).order_by('pk').first()
+                    if tag is None:
+                        tag = Tag(name=name)
+                        tag._audit_actor = request.user
+                        tag.save()
+                    tags.append(tag)
+                document.tags.add(*tags)
+                existing_tag_ids = list(
+                    document.tags.values_list('id', flat=True)
+                )
+        except IntegrityError as exc:
+            raise ValidationError(
+                {'detail': 'Could not add tags because of a database conflict.'}
+            ) from exc
 
         return Response(
             DocumentSerializer(document).data,
             status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=['get', 'post'], url_path='comments')
+    def comments(self, request, id=None):
+        document = self.get_object()
+        if request.method == 'GET':
+            comments = (
+                document.comments.select_related('author', 'parent')
+                .prefetch_related('replies')
+                .annotate(reply_count=Count('replies', distinct=True))
+                .order_by('-created_at')
+            )
+            search = request.query_params.get('search')
+            if search:
+                comments = comments.filter(
+                    Q(content__icontains=search)
+                    | Q(author__username__icontains=search)
+                )
+            return Response(CommentSerializer(comments, many=True).data)
+
+        serializer = CommentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        parent = serializer.validated_data.get('parent')
+        if parent is not None and parent.document_id != document.id:
+            raise ValidationError(
+                {'parent': 'The parent comment must belong to this document.'}
+            )
+        with transaction.atomic():
+            set_audit_actor(request.user)
+            comment = serializer.save(
+                document=document,
+                author=request.user,
+            )
+            comment._audit_actor = request.user
+        return Response(
+            CommentSerializer(comment).data,
+            status=status.HTTP_201_CREATED,
         )
