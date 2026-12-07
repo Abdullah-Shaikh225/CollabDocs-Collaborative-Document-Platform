@@ -1,7 +1,14 @@
 import django_filters
 from django.db.models import Q
+from django_filters import rest_framework as drf_filters
 
-from collabdocs.models import Document, Tag
+from collabdocs.models import (
+    AuditLog,
+    Comment,
+    Document,
+    Tag,
+    WorkspaceMember,
+)
 
 
 class UUIDInFilter(django_filters.BaseInFilter, django_filters.UUIDFilter):
@@ -12,6 +19,9 @@ class CharInFilter(django_filters.BaseInFilter, django_filters.CharFilter):
     """?status_in=draft,published"""
 
 
+# --------------------------------------------------------------------------- #
+# Documents
+# --------------------------------------------------------------------------- #
 class DocumentFilter(django_filters.FilterSet):
     workspace = django_filters.UUIDFilter(field_name='workspace_id')
     workspace_in = UUIDInFilter(field_name='workspace_id', lookup_expr='in')
@@ -82,6 +92,9 @@ class DocumentFilter(django_filters.FilterSet):
         return queryset.filter(query) if query else queryset
 
 
+# --------------------------------------------------------------------------- #
+# Tags
+# --------------------------------------------------------------------------- #
 class TagFilter(django_filters.FilterSet):
     name = django_filters.CharFilter(field_name='name', lookup_expr='icontains')
     name_in = CharInFilter(method='filter_name_in')
@@ -104,7 +117,76 @@ class TagFilter(django_filters.FilterSet):
         return queryset.filter(name__in=names)
 
     def filter_workspace(self, queryset, name, value):
+        # Only workspaces the user belongs to can be used as a filter.
+        is_member = WorkspaceMember.objects.filter(
+            user=self.request.user, workspace_id=value
+        ).exists()
+        if not is_member:
+            return queryset.none()
         tag_ids = Tag.documents.through.objects.filter(
             document__workspace_id=value
         ).values_list('tag_id', flat=True)
         return queryset.filter(id__in=tag_ids)
+
+
+# --------------------------------------------------------------------------- #
+# Comments
+# --------------------------------------------------------------------------- #
+class CommentFilter(django_filters.FilterSet):
+    document = django_filters.UUIDFilter(field_name='document_id')
+    document_in = UUIDInFilter(field_name='document_id', lookup_expr='in')
+    parent = django_filters.UUIDFilter(field_name='parent_id')
+    top_level = drf_filters.BooleanFilter(method='filter_top_level')
+    author = django_filters.UUIDFilter(field_name='author_id')
+    content = django_filters.CharFilter(
+        field_name='content', lookup_expr='icontains'
+    )
+    created_after = django_filters.IsoDateTimeFilter(
+        field_name='created_at', lookup_expr='gte'
+    )
+    created_before = django_filters.IsoDateTimeFilter(
+        field_name='created_at', lookup_expr='lte'
+    )
+
+    # reply_count is annotated in CommentViewSet.get_queryset()
+    min_replies = django_filters.NumberFilter(
+        field_name='reply_count', lookup_expr='gte'
+    )
+
+    ordering = django_filters.OrderingFilter(
+        fields=(('created_at', 'created_at'),)
+    )
+
+    class Meta:
+        model = Comment
+        fields = []
+
+    def filter_top_level(self, queryset, name, value):
+        return queryset.filter(parent__isnull=bool(value))
+
+
+# --------------------------------------------------------------------------- #
+# Audit logs
+# --------------------------------------------------------------------------- #
+class AuditLogFilter(django_filters.FilterSet):
+    action = django_filters.CharFilter(field_name='action', lookup_expr='iexact')
+    action_in = CharInFilter(field_name='action', lookup_expr='in')
+    model_name = django_filters.CharFilter(
+        field_name='model_name', lookup_expr='iexact'
+    )
+    object_id = django_filters.CharFilter(field_name='object_id')
+    actor = django_filters.UUIDFilter(field_name='actor_id')
+    timestamp_after = django_filters.IsoDateTimeFilter(
+        field_name='timestamp', lookup_expr='gte'
+    )
+    timestamp_before = django_filters.IsoDateTimeFilter(
+        field_name='timestamp', lookup_expr='lte'
+    )
+
+    ordering = django_filters.OrderingFilter(
+        fields=(('timestamp', 'timestamp'),)
+    )
+
+    class Meta:
+        model = AuditLog
+        fields = []

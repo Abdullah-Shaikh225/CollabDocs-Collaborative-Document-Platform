@@ -97,8 +97,9 @@ class Document(UUIDModel):
             if self._state.adding:
                 self.version_counter = 0
                 super().save(*args, **kwargs)
-                # lock the row so two simultaneous saves cannot get the same number
-                type(self).objects.select_for_update().get(pk=self.pk)
+                locked_document = type(self).objects.select_for_update().get(
+                    pk=self.pk
+                )
             else:
                 locked_document = type(self).objects.select_for_update().get(
                     pk=self.pk
@@ -106,7 +107,18 @@ class Document(UUIDModel):
                 self.version_counter = locked_document.version_counter
                 super().save(*args, **kwargs)
 
-            version_number = self.versions.count() + 1
+            # version_counter only ever goes up, so a number is never reused,
+            # even if an older (or the newest) DocumentVersion is deleted.
+            latest_version_number = (
+                DocumentVersion.objects.filter(document_id=self.pk).aggregate(
+                    max_version=Max('version_number')
+                )['max_version']
+                or 0
+            )
+            version_number = max(
+                locked_document.version_counter,
+                latest_version_number,
+            ) + 1
             type(self).objects.filter(pk=self.pk).update(
                 version_counter=version_number
             )
@@ -178,6 +190,14 @@ class Comment(UUIDModel):
 
 class Tag(UUIDModel):
     name = models.CharField(max_length=100, unique=True)
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='created_tags',
+        editable=False,
+    )
     documents = models.ManyToManyField(
         Document,
         related_name='tags',

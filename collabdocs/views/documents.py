@@ -224,7 +224,9 @@ class DocumentViewSet(ModelViewSet):
                 for name in tag_names:
                     tag = Tag.objects.filter(name__iexact=name).order_by('pk').first()
                     if tag is None:
-                        tag, _ = Tag.objects.get_or_create(name=name)
+                        tag, _ = Tag.objects.get_or_create(
+                            name=name, defaults={'created_by': request.user}
+                        )
                     tags.append(tag)
                 document.tags.add(*tags)
         else:  # DELETE -> detach

@@ -1,4 +1,4 @@
-from rest_framework.permissions import BasePermission
+from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 from collabdocs.models import Workspace, WorkspaceMember
 
@@ -50,3 +50,33 @@ class IsWorkspaceEditorOrAdmin(IsWorkspaceMember):
             and membership.role
             in (WorkspaceMember.Role.ADMIN, WorkspaceMember.Role.EDITOR)
         )
+
+class CanAccessComment(IsWorkspaceMember):
+    """Object-level rules for comments (a comment's workspace is its document's).
+
+    - any member of the workspace can read comments
+    - only the author can edit a comment
+    - only the author or a workspace admin can delete a comment
+    """
+
+    def has_object_permission(self, request, view, obj):
+        membership = _membership_for(request.user, obj.document.workspace)
+        if membership is None:
+            self.message = 'You must be a member of this workspace.'
+            return False
+        if request.method in SAFE_METHODS:
+            return True
+
+        is_author = obj.author_id == request.user.id
+        if request.method == 'DELETE':
+            if is_author or membership.role == WorkspaceMember.Role.ADMIN:
+                return True
+            self.message = (
+                'Only the comment author or a workspace admin can delete this comment.'
+            )
+            return False
+
+        if is_author:
+            return True
+        self.message = 'You can only edit your own comments.'
+        return False

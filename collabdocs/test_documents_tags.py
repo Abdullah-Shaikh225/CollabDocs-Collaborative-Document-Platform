@@ -2,57 +2,15 @@ from datetime import timedelta
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from rest_framework.test import APIClient
 
 from collabdocs.models import (
     Document,
     DocumentVersion,
     Tag,
-    User,
     Workspace,
     WorkspaceMember,
 )
-
-
-def make_user(name):
-    return User.objects.create_user(
-        username=name,
-        password='Str0ng-pass!',
-        email=f'{name}@example.com',
-        phone=str(abs(hash(name)))[:10],
-        first_name=name,
-        last_name='Tester',
-    )
-
-
-class DocumentTagTestBase(TestCase):
-    def setUp(self):
-        self.admin = make_user('admin')
-        self.editor = make_user('editor')
-        self.viewer = make_user('viewer')
-        self.outsider = make_user('outsider')
-
-        self.workspace = Workspace.objects.create(name='Team', owner=self.admin)
-        for user, role in (
-            (self.admin, WorkspaceMember.Role.ADMIN),
-            (self.editor, WorkspaceMember.Role.EDITOR),
-            (self.viewer, WorkspaceMember.Role.VIEWER),
-        ):
-            WorkspaceMember.objects.create(workspace=self.workspace, user=user, role=role)
-
-        self.client = APIClient()
-
-    def login(self, user):
-        self.client.force_authenticate(user=user)
-
-    def make_doc(self, title='Design notes', content='Some text', status='draft', ws=None):
-        return Document.objects.create(
-            title=title,
-            content=content,
-            workspace=ws or self.workspace,
-            created_by=self.admin,
-            status=status,
-        )
+from collabdocs.test_base import DocumentTagTestBase
 
 
 class DocumentCrudTests(DocumentTagTestBase):
@@ -314,6 +272,7 @@ class TagCrudTests(DocumentTagTestBase):
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data['name'], 'machine learning')
         self.assertEqual(res.data['document_count'], 0)
+        self.assertEqual(Tag.objects.get(id=res.data['id']).created_by, self.viewer)
 
     def test_duplicate_tag_is_409(self):
         Tag.objects.create(name='python')
@@ -330,7 +289,7 @@ class TagCrudTests(DocumentTagTestBase):
 
     def test_list_detail_filters_and_counts(self):
         python = Tag.objects.create(name='python')
-        Tag.objects.create(name='unused')
+        Tag.objects.create(name='unused')  # no documents, not created by admin -> hidden
         hidden_ws = Workspace.objects.create(name='Hidden', owner=self.outsider)
         WorkspaceMember.objects.create(workspace=hidden_ws, user=self.outsider, role='admin')
         python.documents.add(self.make_doc('One doc'), self.make_doc('Two doc'))
@@ -339,7 +298,7 @@ class TagCrudTests(DocumentTagTestBase):
 
         res = self.client.get('/api/tags/')
         counts = {t['name']: t['document_count'] for t in res.data}
-        self.assertEqual(counts, {'python': 2, 'unused': 0})  # secret doc not counted
+        self.assertEqual(counts, {'python': 2})  # secret doc not counted, unused tag hidden
 
         self.assertEqual([t['name'] for t in self.client.get('/api/tags/?name=pyth').data], ['python'])
         self.assertEqual([t['name'] for t in self.client.get('/api/tags/?min_documents=1').data], ['python'])
@@ -348,7 +307,7 @@ class TagCrudTests(DocumentTagTestBase):
         self.assertEqual([t['name'] for t in popular.data], ['python'])
 
     def test_rename_and_delete(self):
-        tag = Tag.objects.create(name='old')
+        tag = Tag.objects.create(name='old', created_by=self.editor)
         Tag.objects.create(name='taken')
         self.login(self.editor)
         self.assertEqual(self.client.patch(f'/api/tags/{tag.id}/', {'name': 'New'}, format='json').data['name'], 'new')
@@ -379,3 +338,95 @@ class VersionAuthorTests(DocumentTagTestBase):
         latest = doc.versions.order_by('-version_number').first()
         self.assertEqual(latest.version_number, 2)
         self.assertEqual(latest.saved_by, self.editor)
+
+class TagVisibilityTests(DocumentTagTestBase):
+    """Users may only see tags tied to workspaces they belong to (or tags they made)."""
+
+    def setUp(self):
+        super().setUp()
+        self.other_ws = Workspace.objects.create(name='Other team', owner=self.outsider)
+        WorkspaceMember.objects.create(workspace=self.other_ws, user=self.outsider, role='admin')
+        self.secret_doc = self.make_doc('Secret plan', ws=self.other_ws)
+        self.secret_tag = Tag.objects.create(name='secret-project')
+        self.secret_tag.documents.add(self.secret_doc)
+        self.shared_tag = Tag.objects.create(name='shared')
+        self.shared_tag.documents.add(self.make_doc('Visible doc'), self.secret_doc)
+
+    def names(self, user, url='/api/tags/'):
+        self.login(user)
+        res = self.client.get(url)
+        self.assertEqual(res.status_code, 200, res.data)
+        return {t['name'] for t in res.data}
+
+    def test_list_only_shows_tags_from_my_workspaces(self):
+        self.assertEqual(self.names(self.viewer), {'shared'})
+        self.assertEqual(self.names(self.outsider), {'secret-project', 'shared'})
+
+    def test_detail_of_hidden_tag_is_404(self):
+        self.login(self.admin)
+        self.assertEqual(self.client.get(f'/api/tags/{self.secret_tag.id}/').status_code, 404)
+        self.assertEqual(self.client.patch(f'/api/tags/{self.secret_tag.id}/', {'name': 'x1'}, format='json').status_code, 404)
+        self.assertEqual(self.client.delete(f'/api/tags/{self.secret_tag.id}/').status_code, 404)
+
+    def test_counts_never_include_other_workspaces(self):
+        self.login(self.admin)
+        shared = next(t for t in self.client.get('/api/tags/').data if t['name'] == 'shared')
+        self.assertEqual(shared['document_count'], 1)
+
+    def test_workspace_filter_only_works_for_my_workspaces(self):
+        self.assertEqual(self.names(self.admin, f'/api/tags/?workspace={self.other_ws.id}'), set())
+        self.assertEqual(self.names(self.admin, f'/api/tags/?workspace={self.workspace.id}'), {'shared'})
+
+    def test_popular_hides_other_workspaces(self):
+        self.assertEqual(self.names(self.admin, '/api/tags/popular/'), {'shared'})
+
+    def test_my_new_tag_is_visible_to_me_but_not_to_others(self):
+        self.login(self.editor)
+        res = self.client.post('/api/tags/', {'name': 'mine-only'}, format='json')
+        self.assertEqual(res.status_code, 201)
+        self.assertIn('mine-only', self.names(self.editor))
+        self.assertNotIn('mine-only', self.names(self.admin))
+        self.assertNotIn('mine-only', self.names(self.outsider))
+
+    def test_tag_auto_created_by_attach_belongs_to_that_user(self):
+        doc = self.make_doc('Taggable')
+        self.login(self.editor)
+        self.client.post(f'/api/documents/{doc.id}/tags/', {'tags': ['fresh']}, format='json')
+        self.assertEqual(Tag.objects.get(name='fresh').created_by, self.editor)
+        self.assertNotIn('fresh', self.names(self.outsider))
+
+
+class VersionNumberNeverReusedTests(DocumentTagTestBase):
+    def test_numbers_are_not_reused_after_deleting_the_newest_version(self):
+        doc = self.make_doc()          # v1
+        doc.content = 'two'
+        doc.save()                     # v2
+        DocumentVersion.objects.filter(document=doc, version_number=2).delete()
+        doc.content = 'three'
+        doc.save()                     # must be v3, not v2 again
+        self.assertEqual(
+            list(doc.versions.order_by('version_number').values_list('version_number', flat=True)),
+            [1, 3],
+        )
+
+    def test_numbers_are_not_reused_after_deleting_an_older_version(self):
+        doc = self.make_doc()
+        for text in ('two', 'three'):
+            doc.content = text
+            doc.save()                 # v2, v3
+        DocumentVersion.objects.filter(document=doc, version_number=1).delete()
+        doc.content = 'four'
+        doc.save()
+        self.assertEqual(
+            list(doc.versions.order_by('version_number').values_list('version_number', flat=True)),
+            [2, 3, 4],
+        )
+        doc.refresh_from_db()
+        self.assertEqual(doc.version_counter, 4)
+
+    def test_numbering_is_per_document(self):
+        first, second = self.make_doc('First doc'), self.make_doc('Second doc')
+        first.content = 'changed'
+        first.save()
+        self.assertEqual(first.version_counter, 2)
+        self.assertEqual(second.versions.count(), 1)

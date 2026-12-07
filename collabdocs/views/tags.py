@@ -35,14 +35,29 @@ class TagViewSet(ModelViewSet):
         ).values_list('workspace_id', flat=True)
 
     def get_queryset(self):
-        # Count only the documents in workspaces the user can access.
-        return Tag.objects.annotate(
-            document_count=Count(
-                'documents',
-                filter=Q(documents__workspace_id__in=self._workspace_ids()),
-                distinct=True,
+        """Only tags the user is allowed to see:
+        - tags used on a document in a workspace the user belongs to, or
+        - tags the user created themselves (so a new tag can be seen and
+          managed before it is attached to a document).
+        document_count only counts documents in the user's own workspaces."""
+        user = self.request.user
+        if not user.is_authenticated:
+            return Tag.objects.none()
+        workspace_ids = self._workspace_ids()
+        visible_tag_ids = Tag.documents.through.objects.filter(
+            document__workspace_id__in=workspace_ids
+        ).values_list('tag_id', flat=True)
+        return (
+            Tag.objects.filter(Q(id__in=visible_tag_ids) | Q(created_by=user))
+            .annotate(
+                document_count=Count(
+                    'documents',
+                    filter=Q(documents__workspace_id__in=workspace_ids),
+                    distinct=True,
+                )
             )
-        ).order_by('name')
+            .order_by('name')
+        )
 
     def _check_can_manage(self, tag):
         """Tags are global, so renaming/deleting needs editor+ rights in every
@@ -73,7 +88,7 @@ class TagViewSet(ModelViewSet):
 
         try:
             with transaction.atomic():
-                tag = serializer.save()
+                tag = serializer.save(created_by=request.user)
         except IntegrityError:
             return Response({'detail': DUPLICATE_MESSAGE}, status=status.HTTP_409_CONFLICT)
 
