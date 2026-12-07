@@ -1,18 +1,26 @@
+
 from rest_framework import serializers
 
 from collabdocs.models import (
-    Comment,
     Document,
     DocumentVersion,
-    Tag,
     Workspace,
-    WorkspaceMember,
+)
+from collabdocs.serializers.comments import CommentSerializer
+from collabdocs.serializers.tags import (
+    TagSerializer,
+    normalize_tag_name,
+    validate_tag_name,
 )
 
 
 class DocumentSerializer(serializers.ModelSerializer):
     workspace = serializers.PrimaryKeyRelatedField(
         queryset=Workspace.objects.all(),
+    )
+    workspace_name = serializers.CharField(
+        source='workspace.name',
+        read_only=True,
     )
     created_by = serializers.PrimaryKeyRelatedField(read_only=True)
     tags = serializers.SlugRelatedField(
@@ -22,16 +30,8 @@ class DocumentSerializer(serializers.ModelSerializer):
     )
     tag_count = serializers.SerializerMethodField()
     is_published = serializers.SerializerMethodField()
+    latest_version_number = serializers.SerializerMethodField()
     comment_count = serializers.SerializerMethodField()
-
-    def get_tag_count(self, obj):
-        return obj.tags.count()
-
-    def get_is_published(self, obj):
-        return obj.status == Document.Status.PUBLISHED
-
-    def get_comment_count(self, obj):
-        return getattr(obj, 'comment_count', obj.comments.count())
 
     class Meta:
         model = Document
@@ -40,21 +40,94 @@ class DocumentSerializer(serializers.ModelSerializer):
             'title',
             'content',
             'workspace',
+            'workspace_name',
             'created_by',
             'status',
             'updated_at',
             'tags',
             'tag_count',
             'is_published',
+            'latest_version_number',
             'comment_count',
         )
-        read_only_fields = ('id', 'created_by', 'updated_at', 'tags')
+        read_only_fields = (
+            'id',
+            'created_by',
+            'updated_at',
+            'tags',
+            'workspace_name',
+            'tag_count',
+            'is_published',
+            'latest_version_number',
+            'comment_count',
+        )
+
+    def get_tag_count(self, obj):
+        return obj.tags.count()
+
+    def get_is_published(self, obj):
+        return obj.status == Document.Status.PUBLISHED
+
+    def get_latest_version_number(self, obj):
+        return obj.version_counter
+
+    def get_comment_count(self, obj):
+        count = getattr(obj, 'comment_count', None)
+        if count is None:
+            count = obj.comments.count()
+        return count
+
+    def validate_title(self, value):
+        title = ' '.join(value.split())
+
+        if len(title) < 3:
+            raise serializers.ValidationError(
+                'Title must be at least 3 characters long.'
+            )
+
+        return title
+
+    def validate(self, attrs):
+        instance = self.instance
+        workspace = attrs.get('workspace')
+
+        if instance is not None and workspace is not None:
+            if workspace.pk != instance.workspace_id:
+                raise serializers.ValidationError(
+                    {
+                        'workspace': (
+                            'A document cannot be moved to another workspace.'
+                        )
+                    }
+                )
+
+        target_workspace = workspace or (
+            instance.workspace if instance else None
+        )
+
+        if target_workspace is not None and not target_workspace.is_active:
+            raise serializers.ValidationError(
+                {
+                    'workspace': (
+                        'This workspace is inactive. Documents cannot be '
+                        'created or edited in it.'
+                    )
+                }
+            )
+
+        return attrs
 
 
 class DocumentVersionSerializer(serializers.ModelSerializer):
     class Meta:
         model = DocumentVersion
-        fields = ('id', 'version_number', 'content', 'saved_by', 'saved_at')
+        fields = (
+            'id',
+            'version_number',
+            'content',
+            'saved_by',
+            'saved_at',
+        )
         read_only_fields = ('id', 'saved_by', 'saved_at')
 
 
@@ -65,122 +138,10 @@ class DocumentTagsInputSerializer(serializers.Serializer):
     )
 
     def validate_tags(self, tags):
-        normalized = [name.strip().casefold() for name in tags]
-        if any(not name for name in normalized):
-            raise serializers.ValidationError('Tag names cannot be blank.')
-        if any(len(name) > 100 for name in normalized):
-            raise serializers.ValidationError(
-                'Tag names cannot exceed 100 characters after normalization.'
-            )
+        normalized = []
+
+        for raw_name in tags:
+            normalized_name = normalize_tag_name(raw_name)
+            normalized.append(validate_tag_name(normalized_name))
+
         return list(dict.fromkeys(normalized))
-
-
-class CommentSerializer(serializers.ModelSerializer):
-    author_name = serializers.SerializerMethodField()
-    reply_count = serializers.SerializerMethodField()
-
-    def get_author_name(self, obj):
-        if obj.author_id:
-            return obj.author.get_full_name() or obj.author.username
-        return 'Unknown user'
-
-    def get_reply_count(self, obj):
-        return getattr(obj, 'reply_count', obj.replies.count())
-
-    document = serializers.PrimaryKeyRelatedField(
-        queryset=Document.objects.all(),
-        required=False,
-    )
-
-    class Meta:
-        model = Comment
-        fields = (
-            'id',
-            'document',
-            'author',
-            'content',
-            'parent',
-            'created_at',
-            'author_name',
-            'reply_count',
-        )
-        read_only_fields = (
-            'id',
-            'author',
-            'created_at',
-            'author_name',
-            'reply_count',
-        )
-
-    def validate(self, attrs):
-        document = attrs.get('document')
-        if self.instance is not None:
-            if document is not None and document.pk != self.instance.document_id:
-                raise serializers.ValidationError(
-                    {'document': 'A comment cannot be moved to another document.'}
-                )
-            document = self.instance.document
-        parent = attrs.get('parent', getattr(self.instance, 'parent', None))
-        if parent is not None and document is not None:
-            if parent.document_id != document.pk:
-                raise serializers.ValidationError(
-                    {'parent': 'The parent comment must belong to this document.'}
-                )
-        return attrs
-
-
-class TagSerializer(serializers.ModelSerializer):
-    document_count = serializers.SerializerMethodField()
-
-    def get_document_count(self, obj):
-        return getattr(obj, 'document_count', obj.documents.count())
-
-    class Meta:
-        model = Tag
-        fields = ('id', 'name', 'document_count')
-        read_only_fields = ('id', 'document_count')
-
-
-class TagCreateSerializer(serializers.ModelSerializer):
-    documents = serializers.PrimaryKeyRelatedField(
-        many=True,
-        queryset=Document.objects.all(),
-        write_only=True,
-    )
-
-    def validate_documents(self, documents):
-        if not documents:
-            raise serializers.ValidationError(
-                'Select at least one document to scope this tag.'
-            )
-        user = self.context['request'].user
-        workspace_ids = set(
-            Document.objects.filter(
-                pk__in=[document.pk for document in documents]
-            ).values_list('workspace_id', flat=True)
-        )
-        editable_workspace_ids = set(
-            WorkspaceMember.objects.filter(
-                workspace_id__in=workspace_ids,
-                user=user,
-                role__in=(
-                    WorkspaceMember.Role.ADMIN,
-                    WorkspaceMember.Role.EDITOR,
-                ),
-            ).values_list('workspace_id', flat=True)
-        )
-        if editable_workspace_ids != workspace_ids:
-            raise serializers.ValidationError(
-                'You must be an editor or admin in every document workspace.'
-            )
-        return documents
-
-    def create(self, validated_data):
-        documents = validated_data.pop('documents')
-        tag = Tag.objects.create(**validated_data)
-        tag.documents.add(*documents)
-        return tag
-
-    class Meta:
-        model = Tag
-        fields = ('id', 'name', 'documents')

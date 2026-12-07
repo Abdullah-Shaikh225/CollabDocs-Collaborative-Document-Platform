@@ -128,7 +128,7 @@ class ModelAndSerializerTests(TestCase):
             AuditLog.objects.filter(
                 model_name='Document',
                 object_id=str(document.pk),
-                action='document_updated',
+                action='updated',
                 actor=self.owner,
             ).count(),
             1,
@@ -402,7 +402,7 @@ class ApiAuditTests(APITestCase):
             AuditLog.objects.filter(
                 model_name='Document',
                 object_id=document_id,
-                action='document_created',
+                action='created',
                 actor=self.owner,
             ).count(),
             1,
@@ -589,7 +589,7 @@ class ApiAuditTests(APITestCase):
             AuditLog.objects.filter(
                 model_name='Document',
                 object_id=str(self.document.id),
-                action='document_updated',
+                action='updated',
                 actor=self.member,
             ).count(),
             2,
@@ -602,7 +602,7 @@ class ApiAuditTests(APITestCase):
         initial_audit_count = AuditLog.objects.filter(
             model_name='Document',
             object_id=str(self.document.id),
-            action='document_updated',
+            action='updated',
         ).count()
 
         with patch(
@@ -624,7 +624,7 @@ class ApiAuditTests(APITestCase):
             AuditLog.objects.filter(
                 model_name='Document',
                 object_id=str(self.document.id),
-                action='document_updated',
+                action='updated',
             ).count(),
             initial_audit_count,
         )

@@ -5,4 +5,5 @@ class CollabdocsConfig(AppConfig):
     name = 'collabdocs'
 
     def ready(self):
-        import collabdocs.signals  # noqa: F401
+        # Importing the module registers the Document signal receivers.
+        from collabdocs import signals  # noqa: F401
